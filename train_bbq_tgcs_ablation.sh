@@ -62,6 +62,7 @@ export MATRIX_LR=0.01
 # export LR=0.000075
 # export TOKENS=80000000000 # 80B
 # export MODEL_SIZE_PREFIX="800M"
+# export MATRIX_LR=0.000625
 
 # # 1700M
 # export N_LAYER=20

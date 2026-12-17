@@ -159,6 +159,11 @@ def main(args):
     )
     
     print(f"\nOptimizer:\n{opt}")
+    
+    ranks_log_blocksize = 0
+    for name, module in distributed_backend.get_raw_model(model).named_modules():
+        if name.endswith(".weight_quantizer") and hasattr(module, "log_blocksize"):
+            ranks_log_blocksize = module.log_blocksize
         
     if args.matrix_opt == "adamw":
         matrix_opt = adamw.AdamW(
@@ -169,6 +174,9 @@ def main(args):
             hyperball_optimization=args.hyperball_optimization,
             constraint=args.hyperball_constraint,
             log_blocksize=args.matrix_param_hadamard_log_blocksize,
+            record_projection=args.record_projection,
+            record_ranks=args.record_ranks,
+            ranks_log_blocksize=ranks_log_blocksize,
         )
     elif args.matrix_opt == "muon":
         matrix_opt = muon.Muon(

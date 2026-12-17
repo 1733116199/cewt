@@ -224,6 +224,57 @@ class QuESTTGCS(BaseQuantizer):
         return f"bits={self.bits}, log_blocksize={self.log_blocksize}"
 
 
+class QuESTCGA(BaseQuantizer):
+    '''QuEST with hard rounding in forward and CGA smooth rounding in backward.'''
+
+    def __init__(self, bits=2, log_blocksize=7, initial_alpha=0.5, final_alpha=1e-3, **kwargs):
+        super().__init__(bits)
+        self.n_levels = 1 << self.bits
+        self.half_n_levels = 1 << (self.bits - 1)
+        self.log_blocksize = log_blocksize
+        self.initial_alpha = initial_alpha
+        self.final_alpha = final_alpha
+        self.alpha: torch.Tensor
+        self.register_buffer("alpha", torch.tensor(min(max(initial_alpha, 1e-3), 0.5), dtype=torch.float32), persistent=False)
+
+    def quantize(self, x: torch.Tensor, detach_step=False):
+        if self.log_blocksize > 0:
+            x = my_hadamard_transform(x, self.log_blocksize)
+        std = x.square().mean(dim=-1, keepdim=True).sqrt()
+        scale = std * OPTIMAL_GAUSSIAN_SCALES[self.bits] + 1e-8
+        step = scale / (self.n_levels - 1) * 2
+        if detach_step:
+            step = step.detach()
+        x = x / step - 1 / 2
+        x = torch.clip(x, -self.half_n_levels - 0.5, self.half_n_levels - 1 + 0.5)
+        xq = torch.round(x).clip(-self.half_n_levels, self.half_n_levels - 1)
+        return xq, x, step
+
+    @staticmethod
+    def smooth_round(x: torch.Tensor, alpha):
+        alpha = torch.as_tensor(alpha, dtype=x.dtype, device=x.device).clamp(min=1e-3, max=0.5)
+        boundary = torch.floor(x).detach() + 0.5
+        distance = x - boundary
+        return torch.clip(distance * (0.5 / alpha), -0.5, 0.5) + boundary
+
+    def forward(self, x: torch.Tensor):
+        xq, x, step = self.quantize(x)
+        x_backward = self.smooth_round(x, self.alpha)
+        x = xq.detach() + (x_backward - x_backward.detach())
+        return (x + 1 / 2) * step
+
+    @torch.no_grad()
+    def entropy(self, x: torch.Tensor):
+        xq = self.quantize(x)[0].int()
+        prob: torch.Tensor = torch.unique(xq, return_counts=True)[1]
+        prob = prob / prob.sum()
+        assert prob.numel() <= self.n_levels
+        return torch.sum(-prob * torch.log2(prob))
+
+    def extra_repr(self):
+        return f"bits={self.bits}, log_blocksize={self.log_blocksize}, initial_alpha={self.initial_alpha}, final_alpha={self.final_alpha}"
+
+
 class BBQTGCS(torch.nn.Module):
     '''
         Implementation of BBQ with per-tensor std for quantization grid and per-channel std for scaling.
@@ -1584,6 +1635,7 @@ QUANTIZER_CLASSES = {
     "QuESTImproved": QuESTImproved,
     "BBQ": BBQ,
     "QuESTTGCS": QuESTTGCS,
+    "QuESTCGA": QuESTCGA,
     "BBQTGCS": BBQTGCS,
     "LSQ": LSQ,
     "QuESTPQN": QuESTPQN,

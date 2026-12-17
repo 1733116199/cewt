@@ -86,7 +86,7 @@ def parse_args(base_parser, args, namespace):
     parser.add_argument("--hyperball_optimization", default=0, type=int, choices=[0, 1])
     parser.add_argument("--hyperball_optimization_head", default=0, type=int, choices=[0, 1])
     parser.add_argument("--hyperball_init", default="lecun", type=str, choices=["lecun", "torch", "none", "spectral_mu_p"])
-    parser.add_argument("--hyperball_constraint", default="none", type=str, choices=["none", "gaussian"])
+    parser.add_argument("--hyperball_constraint", default="none", type=str, choices=["none", "gaussian", "symmetric_uniform", "laplace", "logistic", "debug_gaussian"])
     parser.add_argument(
         "--grad-clip", default=1.0, type=float
     )  # default value is 1.0 in NanoGPT
@@ -260,6 +260,23 @@ def parse_args(base_parser, args, namespace):
         default=0.0,
     )
     parser.add_argument(
+        "--debug_nan_checks",
+        action="store_true",
+        help="Exit on NaN/Inf loss or gradients; save a diagnostic checkpoint on invalid gradients",
+    )
+    parser.add_argument(
+        "--iterative_freezing_frequency_threshold_start",
+        type=float,
+        default=1.0,
+        help="Initial frequency threshold before cosine decay",
+    )
+    parser.add_argument(
+        "--iterative_freezing_frequency_threshold",
+        type=float,
+        default=2.0,
+        help="Final frequency threshold after cosine decay from 1.0; values above 1 disable iterative freezing",
+    )
+    parser.add_argument(
         "--log_ema_oscillation_frequency",
         type=int,
         default=0,
@@ -269,6 +286,21 @@ def parse_args(base_parser, args, namespace):
         type=float,
         default=0.01,
     )
+    parser.add_argument(
+        "--record_projection",
+        type=int,
+        default=0,
+    )
+    parser.add_argument(
+        "--record_ranks",
+        type=int,
+        default=0,
+    )
+    parser.add_argument(
+        "--start_cga_ratio",
+        type=float,
+        default=0,
+    )
 
 
     config = parser.parse_args(args, namespace)
@@ -277,4 +309,18 @@ def parse_args(base_parser, args, namespace):
     config.hyperball_optimization = not not config.hyperball_optimization
     config.hyperball_optimization_head = not not config.hyperball_optimization_head
     config.sso_post_retract = not not config.sso_post_retract
+    assert 0.0 <= config.start_cga_ratio and config.start_cga_ratio <= 1.0, "start_cga_ratio must be in [0, 1]"
+    if config.iterative_freezing_frequency_threshold <= 1.0:
+        assert 0.0 <= config.iterative_freezing_frequency_threshold <= 1.0, "Iterative freezing frequency threshold must be in [0, 1], or above 1 to disable"
+        assert config.log_ema_oscillation_frequency, "Iterative freezing requires oscillation-frequency logging"
+        assert config.w_quant == "QuESTImproved", "Iterative freezing requires QuESTImproved weight quantization"
+        assert config.w_quant_kwargs.get("log_blocksize", 7) == 0, "Iterative freezing requires weight HT disabled (log_blocksize=0)"
+        assert config.matrix_opt == "adamw", "Iterative freezing requires AdamW"
+        assert not config.hyperball_optimization, "Iterative freezing requires hyperball_optimization=0"
+        assert not config.hyperball_optimization_head, "Iterative freezing requires hyperball_optimization_head=0"
+        assert config.hyperball_constraint == "none", "Iterative freezing requires hyperball_constraint=none"
+        assert config.matrix_param_hadamard_log_blocksize == 0, "Iterative freezing requires optimizer HT disabled"
+        assert config.pi_alpha == 0.0 and config.dl_alpha == 0.0, "Iterative freezing cannot be combined with PI or DL"
+        assert config.a_quant != "QuESTCGA", "Iterative freezing cannot be combined with CGA activation quantization"
+        assert 0.0 < config.ema_oscillation_frequency_momentum <= 1.0, "Iterative freezing requires EMA momentum in (0, 1]"
     return config

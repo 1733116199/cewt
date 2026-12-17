@@ -1,6 +1,9 @@
 # Quantization-Aware Training with Constrained Empirical Weight Distribution
 
-This is the implementation of our work "Quantization-Aware Training with Constrained Empirical Weight Distribution".
+[![arXiv](https://img.shields.io/badge/arXiv-1234.56789-b31b1b.svg)](https://arxiv.org/abs/2609.32659)
+[![OpenReview](https://img.shields.io/badge/OpenReview-Paper-8c1b13.svg)](https://openreview.net/forum?id=vSqsA99XH4)
+
+This is the implementation of our work "Quantization-Aware Training with Constrained Empirical Weight Distribution". The paper is accepted at ICLR 2027.
 We provide scripts that allows readers to recreate all data in our figures and tables.
 
 ### Setup
@@ -12,9 +15,9 @@ pip install -r requirements.txt
 Our code under is adapted from [QuEST](https://github.com/IST-DASLab/QuEST/tree/main) with a few modifications. The vision code in `vision/` is adapted from [Facebook/DeiT](https://github.com/facebookresearch/deit). 
 
 The most important pieces of code are as follows:
-1. The code for CEWT is in `./optimizer/project.py`
-1. The code for optimizers with CEWT integration is under `./optimizer/*.py`
-2. The code for quantizers with CEWT integration is in `./models/quantization/base_linear.py`
+1. The code for CEWT is in `src/optimizer/project.py`
+1. The code for optimizers with CEWT integration is under `src/optimizer/*.py`
+2. The code for quantizers with CEWT integration is in `src/models/quantization/base_linear.py`
 
 ### Figure 1: Effects of CEWT
 First, run the following experiments.
@@ -26,7 +29,7 @@ bash train_quest_tgcs.sh 2 gaussian llama adamw;
 bash train_lsq.sh 2 none llama adamw;
 bash train_lsq.sh 2 gaussian llama adamw;
 ```
-Then, find your checkpoints under `./exps` and edit `src/plots.ipynb` as necessary.
+Then, find your checkpoints under `./exps` and edit `src/plots2.ipynb` as necessary.
 
 
 ### Figure 2: Visualization of CEWT
@@ -165,8 +168,30 @@ for dl_alpha in 1e-1 1e-2 1e-3 1e-4 1e-5 1e-6 1e-7 1e-8; do
 done
 ```
 
+### Table A: Periodic Interpolation and Dampening Loss on LLaMA-125M
+Uncomment the following:
+```bash
+# # 50M
+# export N_LAYER=7
+# export N_EMBD=768
+# export N_HEAD=6
+# export LR=0.0012
+# export TOKENS=5000000000 # 5B
+# export MODEL_SIZE_PREFIX="50M"
+# export MATRIX_LR=0.01
+```
+Then run:
+```bash
+bash train_quest.sh 2 none llama adamw;
+bash train_quest_tgcs.sh 2 gaussian llama adamw;
+bash train_quest_pi.sh 2 none llama adamw 1e-3;
+bash train_quest_pi.sh 2 none llama adamw 1e-2;
+bash train_quest_dl.sh 2 none llama adamw 1e-5;
+bash train_quest_dl.sh 2 none llama adamw 1e-3;
+```
+
 ### Table 11: PQN
-Run these experiments to recreate the data.
+Run these experiments to recreate the LLaMA-95M rows. 
 ```bash
 for bits in 1 2 3; do 
       bash train_bbq.sh $bits none llama adamw;
@@ -177,6 +202,18 @@ for bits in 1 2 3; do
       bash train_quest_tgcs.sh $bits gaussian llama adamw;
 done
 ```
+For the LLaMA-125M rows, uncomment the following
+```bash
+# # 50M
+# export N_LAYER=7
+# export N_EMBD=768
+# export N_HEAD=6
+# export LR=0.0012
+# export TOKENS=5000000000 # 5B
+# export MODEL_SIZE_PREFIX="50M"
+# export MATRIX_LR=0.01
+```
+and then rerun the commands above.
 
 ### Table 12: Full-Precision Perplexity
 Run these experiments to recreate the data.
@@ -216,5 +253,94 @@ for bits in 1 2; do
       bash train_bbq_tgcs.sh $bits gaussian BBQ 600;
       bash train_quest.sh $bits none QuESTImproved 600;
       bash train_quest_tgcs.sh $bits gaussian QuESTImproved 600;
+done
+```
+
+### Table 17: CEWT Applied to Different Distribution Priors
+Run the following experiments.
+```bash
+bash train_quest_dist_log.sh 2 none llama adamw;
+for dist in gaussian laplace logistic symmetric_uniform; do
+      bash train_quest_tgcs_dist_log.sh 2 $dist llama adamw;
+done
+```
+Use `final-val/perplexity` and the last recorded `rbm/total` and `ema_osc_freq/total` from W&B. Multiply the EMA oscillation frequency by `1e4` for the units in the table.
+
+### Figures 9 and 10: Rank Change and Projection Displacement
+Run the following experiments.
+```bash
+bash train_quest_tgcs_measure.sh 2 gaussian llama adamw;
+bash train_bbq_tgcs_measure.sh 2 gaussian llama adamw;
+```
+For Figure 9, plot `rank_change_ratio/total` and `matrix_lr` against `iter`. For Figure 10, use `projection_ratio/total` for projection displacement ratio and `update_ratio/module.transformer.h.0.attn.c_attn.weight` (which is identical to every other layer equipment with hypersphere optimization) for optimizer update ratio. Divide the projection ratio by the update ratio to plot their relative size.
+
+### Table 18: Iterative Freezing
+Run the following experiments. 
+```bash
+bash train_quest_tgcs.sh 2 gaussian llama adamw;
+bash train_quest_ablation.sh 2 none llama adamw 0 0;
+bash train_quest_adamw_iterative_freeze.sh 2 none llama adamw 2.0 1.0;
+
+for final in 0.01 0.005 0.0025; do
+      bash train_quest_adamw_iterative_freeze.sh 2 none llama adamw $final 0.02;
+done
+for final in 0.05 0.01 0.005 0.001 0.0005; do
+      bash train_quest_adamw_iterative_freeze.sh 2 none llama adamw $final 1.0;
+done
+```
+
+### Table 19: Confidence-Guided Annealing
+Run the following experiments. The last three arguments to `train_quest_cga.sh` are the initial BRx, final BRx, and the fraction of training before CGA starts. For example, use `0.9` to enable CGA during the last 10% of training.
+```bash
+bash train_quest.sh 2 none llama adamw;
+bash train_quest_tgcs.sh 2 gaussian llama adamw;
+
+for final in 0.1 0.05; do
+      bash train_quest_cga.sh 2 none llama adamw 0.5 $final 0.9;
+done
+for brx in 0.01 0.007 0.005 0.003 0.001; do
+      bash train_quest_cga.sh 2 none llama adamw $brx $brx 0.9;
+done
+for final in 0.1 0.05 0.025 0.01 0.005 0.001; do
+      bash train_quest_cga.sh 2 none llama adamw 0.5 $final 0.8;
+done
+for final in 0.05 0.025; do
+      bash train_quest_cga.sh 2 none llama adamw 0.5 $final 0.5;
+done
+bash train_quest_cga.sh 2 none llama adamw 0.5 0.25 0.0;
+```
+
+### Table 20: AdamW versus AdamH
+Use the AdamH and Adam-CEWT runs from Table 11. 
+For the LLaMA-95M AdamW rows, run the following experiments.
+```bash
+for bits in 1 2; do
+      bash train_quest_adamw.sh $bits none llama adamw;
+      bash train_bbq_adamw.sh $bits none llama adamw;
+done
+```
+To recreate the 125M results, uncomment the following. Note that 50M here refers to non-embedding parameters.
+```bash
+# # 50M
+# export N_LAYER=7
+# export N_EMBD=768
+# export N_HEAD=6
+# export LR=0.0012
+# export TOKENS=5000000000 # 5B
+# export MODEL_SIZE_PREFIX="50M"
+# export MATRIX_LR=0.01
+```
+and then run
+```bash
+bash train_quest_adamw.sh 1 none llama adamw;
+bash train_bbq_adamw.sh 1 none llama adamw;
+```
+
+### Table 21: Multi-Seed Statistics
+Run the following experiments.
+```bash
+for seed in 0 1 2; do
+      bash train_bbq_seed.sh 2 none llama adamw $seed;
+      bash train_bbq_tgcs_seed.sh 2 gaussian llama adamw $seed;
 done
 ```

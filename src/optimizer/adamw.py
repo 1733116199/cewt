@@ -8,7 +8,7 @@ from torch import nn
 from torch.optim import Optimizer
 
 from transformers.utils.versions import require_version
-from .project import project_to_gaussian, my_hadamard_transform
+from .project import get_ranks, project_to_gaussian, my_hadamard_transform, project_to_symmetric_uniform, project_to_laplace, project_to_logistic
 
 class AdamW(Optimizer):
 
@@ -22,6 +22,9 @@ class AdamW(Optimizer):
         hyperball_optimization: bool = False,
         constraint: str = "none",
         log_blocksize: int = 0,
+        record_ranks: bool = False,
+        record_projection: bool = False,
+        ranks_log_blocksize: int = 0,
     ):
         require_version("torch>=1.5.0")  # add_ with alpha
         if lr < 0.0:
@@ -34,8 +37,16 @@ class AdamW(Optimizer):
             raise ValueError(f"Invalid epsilon value: {eps} - should be >= 0.0")
         if log_blocksize < 0:
             raise ValueError(f"Invalid log_blocksize value: {log_blocksize} - should be >= 0")
-        defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay, "hyperball_optimization": hyperball_optimization, "constraint": constraint, "log_blocksize": log_blocksize}
+        if ranks_log_blocksize < 0:
+            raise ValueError(f"Invalid ranks_log_blocksize value: {ranks_log_blocksize} - should be >= 0")
+        defaults = {"lr": lr, "betas": betas, "eps": eps, "weight_decay": weight_decay, "hyperball_optimization": hyperball_optimization, "constraint": constraint, "log_blocksize": log_blocksize, "record_ranks": record_ranks, "record_projection": record_projection, "ranks_log_blocksize": ranks_log_blocksize}
         super().__init__(params, defaults)
+    
+    def __setstate__(self, state):
+        super().__setstate__(state)
+        for group in self.param_groups:
+            for key in ("record_ranks", "record_projection", "ranks_log_blocksize"):
+                group.setdefault(key, self.defaults[key])
 
     @torch.no_grad()
     def step(self, closure: Callable = None):
@@ -110,8 +121,16 @@ class AdamW(Optimizer):
                 
                 if group["hyperball_optimization"]:
                     p.add_(norm_grad, alpha=-group["lr"])
+                    if group["record_projection"]:
+                        old_p = p.data.clone()
                     if group["constraint"] == "gaussian":
                         p.data.copy_(project_to_gaussian(p.data, state["original_norm"]))
+                    elif group["constraint"] == "symmetric_uniform":
+                        p.data.copy_(project_to_symmetric_uniform(p.data, state["original_norm"]))
+                    elif group["constraint"] == "laplace":
+                        p.data.copy_(project_to_laplace(p.data, state["original_norm"]))
+                    elif group["constraint"] == "logistic":
+                        p.data.copy_(project_to_logistic(p.data, state["original_norm"]))
                     elif group["constraint"] == "none":
                         param_norm = torch.linalg.norm(p.data, dtype=torch.float32)
                         p.mul_(state["original_norm"] / (param_norm + 1e-10))
@@ -122,12 +141,31 @@ class AdamW(Optimizer):
                         p.data.copy_(project_to_gaussian(p.data, state["original_norm"]))
                     else:
                         assert False, f"Invalid constraint type: {group['constraint']}"
+                    if group["record_projection"]:
+                        state["projection_rms"] = (p.data - old_p).square().mean().sqrt()
+                        state["projection_ratio"] = state["projection_rms"] / (state["param_rms"] + 1e-10)
                 else:
+                    if group["record_projection"]:
+                        old_p = p.data.clone()
                     if group["weight_decay"] > 0.0:
                         p.mul_(1 - group["lr"] * group["weight_decay"])
+                    if group["record_projection"]:
+                        state["projection_rms"] = (p.data - old_p).square().mean().sqrt()
+                        state["projection_ratio"] = state["projection_rms"] / (state["param_rms"] + 1e-10)
                     p.add_(norm_grad, alpha=-group["lr"])
                     
                 if group["log_blocksize"] > 0:
                     original_param.data.copy_(my_hadamard_transform(p, group["log_blocksize"]))
+                
+                if group["record_ranks"]:
+                    real_p = original_param.data
+                    if group["ranks_log_blocksize"] > 0:
+                        real_p = my_hadamard_transform(original_param.data, group["ranks_log_blocksize"])
+                    curr_ranks = get_ranks(real_p)
+                    if "ranks" in state and state["ranks"] is not None:
+                        state["rank_change_ratio"] = torch.sum(curr_ranks != state["ranks"]) / curr_ranks.numel()
+                        state["average_rank_change"] = torch.mean(torch.abs(curr_ranks - state["ranks"]).to(torch.float32)) / curr_ranks.numel()
+                    state["ranks"] = curr_ranks
+                
 
         return loss

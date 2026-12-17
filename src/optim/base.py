@@ -11,7 +11,7 @@ import math
 
 from logger.logger import DynamicsLogger
 from models.quantization.base_linear import QuantizedLinear
-from models.quantization.base_linear import my_hadamard_transform, QuESTImproved
+from models.quantization.base_linear import my_hadamard_transform, QuESTImproved, QuESTCGA
 from optim.weight_averaging import (
     WeightAverager,
     eval_ema,
@@ -65,13 +65,15 @@ def train(
 
     ema_oscillation_frequencies = None
     last_flip_directions = None
+    freeze = None
+    wema = None
     if cfg.resume_from:
         # This is a full resume including the model weights, optimizer, state
         # dataloader state, random seed, etc. Not indended for fine tuning or
         # other scenarios where some of these should change.
         print(f"\nResuming Training From {cfg.resume_from}")
         ckpt_dir = Path(cfg.resume_from)
-        curr_iter, ema_oscillation_frequencies, last_flip_directions = load_checkpoint(
+        curr_iter, ema_oscillation_frequencies, last_flip_directions, freeze, wema = load_checkpoint(
             model,
             opt,
             matrix_opt,
@@ -93,9 +95,22 @@ def train(
                         ema_oscillation_frequencies[name] = torch.zeros_like(module.weight.data)
                         last_flip_directions[name] = torch.zeros_like(module.weight.data, dtype=torch.int32)
                         
+        if cfg.iterative_freezing_frequency_threshold <= 1.0:
+            with torch.no_grad():
+                freeze = {}
+                wema = {}
+                for name, module in not_compiled_model.named_modules():
+                    if isinstance(module, QuantizedLinear):
+                        freeze[name] = torch.zeros_like(module.weight.data, dtype=torch.bool)
+                        wema[name] = module.weight_quantizer.quantize(module.weight)[0].detach()
+
     if cfg.log_ema_oscillation_frequency:
         if ema_oscillation_frequencies is None or last_flip_directions is None:
             raise ValueError("Checkpoint is missing oscillation-frequency state")
+
+    if cfg.iterative_freezing_frequency_threshold <= 1.0:
+        if freeze is None or wema is None:
+            raise ValueError("Checkpoint is missing iterative-freezing state")
 
     if cfg.weight_average:
         # This does generally not support resuming training, but will work if
@@ -150,12 +165,24 @@ def train(
         pbar = None
     
     while curr_iter <= cfg.iterations:
+        my_alpha = None
+        for module in not_compiled_model.modules():
+            if isinstance(module, QuESTCGA):
+                progress = curr_iter / cfg.iterations
+                if progress > cfg.start_cga_ratio:
+                    progress = (progress - cfg.start_cga_ratio) / (1 - cfg.start_cga_ratio)
+                    my_alpha = (1 - progress) * module.initial_alpha + progress * module.final_alpha
+                    my_alpha = min(max(my_alpha, 1e-3), 0.5)
+                else:
+                    my_alpha = 0.5
+                module.alpha.fill_(my_alpha)
+
         # Save permanent checkpoint
         if cfg.permanent_ckpt_interval > 0:
             if curr_iter % cfg.permanent_ckpt_interval == 0:
                 ckpt_dir = exp_dir / "ckpts" / str(curr_iter)
                 if distributed_backend.is_master_process():
-                    save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, curr_iter, ckpt_dir, ema_oscillation_frequencies, last_flip_directions)
+                    save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, curr_iter, ckpt_dir, ema_oscillation_frequencies, last_flip_directions, freeze, wema)
                 save_worker_state(ckpt_dir)
 
         # Save temporary checkpoint for resuming training
@@ -163,7 +190,7 @@ def train(
             if curr_iter % cfg.latest_ckpt_interval == 0 or curr_iter == cfg.iterations:
                 ckpt_dir = exp_dir / "ckpts" / "latest"
                 if distributed_backend.is_master_process():
-                    save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, curr_iter, ckpt_dir, ema_oscillation_frequencies, last_flip_directions)
+                    save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, curr_iter, ckpt_dir, ema_oscillation_frequencies, last_flip_directions, freeze, wema)
                 save_worker_state(ckpt_dir)
 
         ws = distributed_backend.get_world_size()
@@ -237,9 +264,47 @@ def train(
                         reg = reg + torch.square(postround.detach() * step - preround * step).sum()
                 reg = reg * curr_dl_alpha / cfg.acc_steps
             total_loss = loss + reg
+            if getattr(cfg, "debug_nan_checks", False):
+                if not torch.isfinite(total_loss).all():
+                    raise FloatingPointError(
+                        f"Nonfinite loss at iteration {curr_iter}, microstep {microstep_idx + 1}; "
+                        "exiting without overwriting the last checkpoint"
+                    )
             total_loss.backward()
             substep += 1
-            
+
+        if getattr(cfg, "debug_nan_checks", False):
+            bad_gradient_names = [
+                name for name, parameter in not_compiled_model.named_parameters()
+                if parameter.grad is not None and not torch.isfinite(parameter.grad).all()
+            ]
+            if bad_gradient_names:
+                ckpt_dir = exp_dir / "ckpts" / f"nonfinite_gradients_{curr_iter}"
+                if distributed_backend.is_master_process():
+                    save_checkpoint(
+                        model, opt, matrix_opt, scheduler, matrix_scheduler, curr_iter,
+                        ckpt_dir, ema_oscillation_frequencies, last_flip_directions, freeze, wema, filename="failed.pt"
+                    )
+                    # Model state_dicts do not include gradients, so preserve them separately.
+                    torch.save(
+                        {
+                            "itr": curr_iter,
+                            "bad_gradient_names": bad_gradient_names,
+                            "gradients": {
+                                name: parameter.grad.detach().cpu()
+                                for name, parameter in not_compiled_model.named_parameters()
+                                if parameter.grad is not None
+                            },
+                            "last_inputs": x.detach().cpu(),
+                            "last_targets": y.detach().cpu(),
+                        },
+                        ckpt_dir / "diagnostics.pt",
+                    )
+                raise FloatingPointError(
+                    f"Nonfinite gradients at iteration {curr_iter}: {bad_gradient_names}; "
+                    f"diagnostic checkpoint: {ckpt_dir}; optimizer update was not performed"
+                )
+
         collect_stats = (
             cfg.log_interval
             and (curr_iter + 1) % cfg.log_interval == 0
@@ -272,10 +337,14 @@ def train(
         if cfg.log_ema_oscillation_frequency:
             with torch.no_grad():
                 my_integer_before = {}
+                if cfg.iterative_freezing_frequency_threshold <= 1.0:
+                    old_state = {}
                 for name, module in not_compiled_model.named_modules():
                     if isinstance(module, QuantizedLinear):
                         if hasattr(module.weight_quantizer, "quantize"):
                             my_integer_before[name] = module.weight_quantizer.quantize(module.weight)[0].int()
+                        if cfg.iterative_freezing_frequency_threshold <= 1.0:
+                            old_state[name] = module.weight.detach()[freeze[name]]
             
         pi_norm_ratios = {}
         if cfg.pi_alpha > 0.0:
@@ -321,14 +390,27 @@ def train(
                 num_ema_oscillation_frequencies = 0
                 for name, module in not_compiled_model.named_modules():
                     if isinstance(module, QuantizedLinear):
+                        if cfg.iterative_freezing_frequency_threshold <= 1.0:
+                            module.weight.data[freeze[name]] = old_state[name]
                         if hasattr(module.weight_quantizer, "quantize"):
-                            my_integer_after = module.weight_quantizer.quantize(module.weight)[0].int()
+                            my_integer_after, _, quantization_step = module.weight_quantizer.quantize(module.weight)
+                            my_integer_after = my_integer_after.int()
                             integer_update_direction = my_integer_after - my_integer_before[name]
                             has_flipped = torch.logical_and(
                                 torch.sign(integer_update_direction).int() != torch.sign(last_flip_directions[name]).int(),
                                 integer_update_direction != 0
                             )
                             ema_oscillation_frequencies[name] = cfg.ema_oscillation_frequency_momentum * has_flipped.float() + (1 - cfg.ema_oscillation_frequency_momentum) * ema_oscillation_frequencies[name]
+                            if cfg.iterative_freezing_frequency_threshold <= 1.0:
+                                progress = curr_iter / cfg.iterations
+                                current_freezing_threshold = cfg.iterative_freezing_frequency_threshold + (
+                                    cfg.iterative_freezing_frequency_threshold_start - cfg.iterative_freezing_frequency_threshold
+                                ) * 0.5 * (1 + math.cos(math.pi * progress))
+                                should_freeze_now = ema_oscillation_frequencies[name] > current_freezing_threshold
+                                freeze[name][should_freeze_now] = True
+                                frozen_weights = (torch.round(wema[name]) + 0.5) * quantization_step
+                                module.weight.data[should_freeze_now] = frozen_weights[should_freeze_now]
+                                wema[name] = cfg.ema_oscillation_frequency_momentum * my_integer_before[name] + (1 - cfg.ema_oscillation_frequency_momentum) * wema[name]
                             last_flip_directions[name][has_flipped] = integer_update_direction[has_flipped]
                             total_ema_oscillation_frequency += ema_oscillation_frequencies[name].sum().to(torch.float64)
                             num_ema_oscillation_frequencies += ema_oscillation_frequencies[name].numel()
@@ -345,6 +427,10 @@ def train(
                 grad_scaling_Rs = {}
                 total_grad_scaling_R = 0.0
                 num_grad_scaling_R = 0
+                rank_change_ratios = {}
+                average_rank_changes = {}
+                projection_rmss = {}
+                projection_ratios = {}
                 for name, parameter in not_compiled_model.named_parameters():
                     if parameter.requires_grad:
                         if parameter in matrix_opt.state:
@@ -361,8 +447,20 @@ def train(
                             grad_scaling_Rs[name] = state.get("grad_scaling_R", 0.0)
                             total_grad_scaling_R += state.get("grad_scaling_R", 0.0) * parameter.numel()
                             num_grad_scaling_R += parameter.numel()
+                        if "rank_change_ratio" in state:
+                            rank_change_ratios[name] = state.get("rank_change_ratio", 0.0)
+                        if "projection_rms" in state:
+                            projection_rmss[name] = state.get("projection_rms", 0.0)
+                        if "projection_ratio" in state:
+                            projection_ratios[name] = state.get("projection_ratio", 0.0)
+                        if "average_rank_change" in state:
+                            average_rank_changes[name] = state.get("average_rank_change", 0.0)
                 if num_grad_scaling_R > 0:
                     grad_scaling_Rs["total"] = total_grad_scaling_R / num_grad_scaling_R
+                
+                rank_change_ratios["total"] = sum(rank_change_ratios.values()) / len(rank_change_ratios) if len(rank_change_ratios) > 0 else 0.0
+                projection_rmss["total"] = sum(projection_rmss.values()) / len(projection_rmss) if len(projection_rmss) > 0 else 0.0
+                projection_ratios["total"] = sum(projection_ratios.values()) / len(projection_ratios) if len(projection_ratios) > 0 else 0.0
 
                 rbm = {}
                 total_oscillating_weights = 0
@@ -435,6 +533,14 @@ def train(
                       | {f"grad_scaling_R/{name}": R for name, R in grad_scaling_Rs.items()}  # log grad scaling R values
                       | {f"pi_norm_ratio/{name}": ratio for name, ratio in pi_norm_ratios.items()}  # log pi norm ratios
                       | ({} if not cfg.log_ema_oscillation_frequency else {f"ema_osc_freq/{name}": freq.mean() for name, freq in ema_oscillation_frequencies.items()})  # log EMA oscillation frequencies
+                      | ({"train/current_freezing_threshold": current_freezing_threshold} if cfg.iterative_freezing_frequency_threshold <= 1.0 else {})
+                      | ({f"freeze_fraction/{name}": mask.sum() / mask.numel() for name, mask in freeze.items()} if cfg.iterative_freezing_frequency_threshold <= 1.0 else {})
+                      | ({"freeze_fraction/total": sum(mask.sum() for mask in freeze.values()) / sum(mask.numel() for mask in freeze.values())} if cfg.iterative_freezing_frequency_threshold <= 1.0 else {})
+                      | ({f"rank_change_ratio/{name}": ratio for name, ratio in rank_change_ratios.items()})
+                      | ({f"projection_rms/{name}": rms for name, rms in projection_rmss.items()})
+                      | ({f"projection_ratio/{name}": ratio for name, ratio in projection_ratios.items()})
+                      | ({"my_alpha": my_alpha} if my_alpha is not None else {})
+                      | ({f"average_rank_change/{name}": avg_change for name, avg_change in average_rank_changes.items()})
                 )
     return stats
 

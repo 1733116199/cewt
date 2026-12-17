@@ -242,7 +242,7 @@ def eval_sweep_alphath(
     return x_axis, y_axis_acc, y_axis_pp, y_axis_loss
 
 
-def save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, itr, ckpt_dir: Path, ema_oscillation_frequencies, last_flip_directions):
+def save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, itr, ckpt_dir: Path, ema_oscillation_frequencies, last_flip_directions, freeze=None, wema=None, filename="main.pt"):
     if isinstance(model, torch.nn.parallel.DistributedDataParallel):
         model = model.module
 
@@ -254,10 +254,12 @@ def save_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, itr, ck
         "matrix_scheduler": matrix_scheduler.state_dict(),
         "ema_oscillation_frequencies": ema_oscillation_frequencies,
         "last_flip_directions": last_flip_directions,
+        "freeze": freeze,
+        "wema": wema,
         "itr": itr,
     }
     ckpt_dir.mkdir(exist_ok=True, parents=True)
-    torch.save(checkpoint, ckpt_dir / "main.pt")
+    torch.save(checkpoint, ckpt_dir / filename)
 
 
 def load_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, ckpt_path, device):
@@ -272,8 +274,10 @@ def load_checkpoint(model, opt, matrix_opt, scheduler, matrix_scheduler, ckpt_pa
     matrix_scheduler.load_state_dict(ckpt["matrix_scheduler"])
     ema_oscillation_frequencies = ckpt.get("ema_oscillation_frequencies", None)
     last_flip_directions = ckpt.get("last_flip_directions", None)
+    freeze = ckpt.get("freeze", None)
+    wema = ckpt.get("wema", None)
     itr = ckpt["itr"]
-    return itr, ema_oscillation_frequencies, last_flip_directions
+    return itr, ema_oscillation_frequencies, last_flip_directions, freeze, wema
 
 
 def save_worker_state(ckpt_dir: Path):
