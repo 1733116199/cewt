@@ -272,7 +272,7 @@ Run the following experiments.
 bash train_quest_tgcs_measure.sh 2 gaussian llama adamw;
 bash train_bbq_tgcs_measure.sh 2 gaussian llama adamw;
 ```
-For Figure 9, plot `rank_change_ratio/total` and `matrix_lr` against `iter`. For Figure 10, use `projection_ratio/total` for projection displacement ratio and `update_ratio/module.transformer.h.0.attn.c_attn.weight` (which is identical to every other layer equipment with hypersphere optimization) for optimizer update ratio. Divide the projection ratio by the update ratio to plot their relative size.
+For Figure 9, plot `rank_change_ratio/total` and `matrix_lr` against `iter`. For Figure 10, use `projection_ratio/total` for projection displacement ratio and `update_ratio/module.transformer.h.0.attn.c_attn.weight` (which is identical to every other layer with hypersphere optimization) for optimizer update ratio. Divide the projection ratio by the update ratio to plot their relative size.
 
 ### Table 18: Iterative Freezing
 Run the following experiments. 
